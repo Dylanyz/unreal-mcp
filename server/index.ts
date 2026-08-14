@@ -23,47 +23,63 @@ let remoteNode: RemoteExecution | undefined = undefined
 let enginePath: string | undefined = undefined
 let projectPath: string | undefined = undefined
 
-const connectWithRetry = async (maxRetries: number = 3, retryDelay: number = 2000) => {
-	for (let attempt = 1; attempt <= maxRetries; attempt++) {
-		try {
-			const node = await remoteExecution.getFirstRemoteNode(1000, 5000)
-
-			// Once a node is found, open a command connection
-			await remoteExecution.openCommandConnection(node)
-			remoteNode = remoteExecution
-
-			// Execute a command to verify connection
-			const result = await remoteExecution.runCommand('print("rrmcp:init")')
-			if (!result.success) {
-				throw new Error(`Failed to run command: ${JSON.stringify(result.result)}`)
-			}
-
-			return
-		} catch (error) {
-			console.log(`Connection attempt ${attempt} failed:`, error)
-
-			if (attempt < maxRetries) {
-				console.log(`Retrying in ${retryDelay}ms...`)
-				await new Promise((resolve) => setTimeout(resolve, retryDelay))
-				// Exponential backoff
-				retryDelay = Math.min(retryDelay * 1.5, 10000)
-			} else {
-				console.log("Unable to connect to your Unreal Engine Editor after multiple attempts")
-				remoteExecution.stop()
-				process.exit(1)
-			}
-		}
+// Connect on demand rather than eagerly at startup.
+// Exiting when no editor is found within ~20s (the previous behavior) permanently
+// kills the server for MCP clients that cannot respawn stdio servers mid-session
+// (e.g. Claude Code): any session started before the editor finished loading - or
+// whose editor restarted mid-session - lost this server until a full client restart.
+// Instead, the process starts instantly and idles; the first tool call performs
+// discovery + connection, and a lost connection is re-established transparently on
+// the next call.
+const connectOnce = async () => {
+	try {
+		remoteExecution.closeCommandConnection()
+	} catch {
+		// no stale connection to close
 	}
-}
 
-connectWithRetry()
+	const node = await remoteExecution.getFirstRemoteNode(1000, 5000)
+	await remoteExecution.openCommandConnection(node)
+
+	// Execute a command to verify connection
+	const result = await remoteExecution.runCommand('print("rrmcp:init")')
+	if (!result.success) {
+		throw new Error(`Failed to run command: ${JSON.stringify(result.result)}`)
+	}
+
+	remoteNode = remoteExecution
+}
 
 const tryRunCommand = async (command: string): Promise<string> => {
 	if (!remoteNode) {
-		throw new Error("Remote node is not available")
+		try {
+			await connectOnce()
+		} catch {
+			remoteNode = undefined
+			throw new Error(
+				"Unreal editor not reachable. Is the editor running with Python Remote Execution enabled? Retry once it is up.",
+			)
+		}
 	}
 
-	const result = await remoteNode.runCommand(command)
+	let result
+	try {
+		result = await remoteExecution.runCommand(command)
+	} catch {
+		// The editor was likely closed or restarted since we connected -
+		// drop the stale connection and try once to reconnect.
+		remoteNode = undefined
+		try {
+			await connectOnce()
+			result = await remoteExecution.runCommand(command)
+		} catch {
+			remoteNode = undefined
+			throw new Error(
+				"Lost connection to the Unreal editor and could not reconnect. Is the editor still running? Retry once it is back up.",
+			)
+		}
+	}
+
 	if (!result.success) {
 		throw new Error(`Command failed with: ${result.result}`)
 	}
